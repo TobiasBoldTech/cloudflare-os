@@ -33,6 +33,7 @@ import type {
   HookDescription, ObservationDescription,
 } from "@gadgets/workshop-shared/gatekeeper";
 import type { SpawnCallableOptions } from "../agent-spawner-binding";
+import type { ChatTitleState } from "../chat-title";
 import type { ListingPart } from "../workspace-listing";
 
 // =======================================================================================
@@ -631,9 +632,10 @@ export function chatKeyPrefix(chatId: number, ...leading: number[]): string {
  * A stored chat metadata row. Rows written before proposed-ness became derived (see
  * Overseer.proposedChangeWorkpieceIds) carried a cached `hasProposedChanges` flag; nothing
  * writes or reads it anymore, but old rows still hold stale values, so the stored shape admits
- * it and chatMetaForClient strips it from deliveries.
+ * it and chatMetaForClient strips it from deliveries. The title bookkeeping (see
+ * ChatTitleState) is the Overseer's alone, and is stripped from deliveries too.
  */
-export type StoredChatMetadata = AiChatMetadata & {hasProposedChanges?: boolean};
+export type StoredChatMetadata = AiChatMetadata & ChatTitleState & {hasProposedChanges?: boolean};
 
 /** The key the chatMeta collection's byListing index lists an agent spawner's runs under. */
 export function chatListingSpawnerKey(spawnerId: WorkpieceId): string {
