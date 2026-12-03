@@ -61,6 +61,9 @@ import {
 } from "./ai-models";
 import { AgentTurnError, completeText } from "./ai-invoke";
 import {
+  buildTitleTranscript, chatTitlePrompt, cleanChatTitle, shouldRefreshChatTitle,
+} from "./chat-title";
+import {
   AiGatewayLogRetryableError,
   getAiGatewayConfig,
   getAiGatewayLogCost,
@@ -3908,6 +3911,9 @@ class OverseerImpl implements AgentHooks {
   chatMetaForClient(stored: StoredChatMetadata): AiChatMetadata {
     let meta: StoredChatMetadata = {...stored};
     delete meta.hasProposedChanges;
+    delete meta.titleLocked;
+    delete meta.titleRefreshed;
+    delete meta.completedResponses;
     if (this.storage.nextChatSequences.get(stored.id)?.notificationParticipants !== undefined) {
       meta.notificationsRequireParticipation = true;
     }
@@ -9496,6 +9502,9 @@ class OverseerImpl implements AgentHooks {
           if (meta) {
             delete meta.activeAgent;
             meta.lastActive = this.getChatTimestamp();
+            // A turn that ran to its end is one response, counted toward naming the chat again
+            // from its conversation (see shouldRefreshChatTitle).
+            if (finished) meta.completedResponses = (meta.completedResponses ?? 0) + 1;
             this.storage.chatMeta.put(meta);
           }
 
@@ -9515,6 +9524,9 @@ class OverseerImpl implements AgentHooks {
           if (finished && meta) {
             // Classified here, past the turn's last await, so a decision made as it ended counts.
             this.#publishAgentTurnNotification(chatId, initiator, initiatorUserId);
+            if (shouldRefreshChatTitle(meta)) {
+              this.ctx.waitUntil(this.#refreshChatTitle(chatId, initiatorUserId));
+            }
           }
 
           // A failed turn logged its unread steers before its error (see postAgentErrorMessage),
@@ -10950,7 +10962,8 @@ class OverseerImpl implements AgentHooks {
       }
 
       meta.lastActive = this.getChatTimestamp();
-      meta.title = result;
+      // Renamed while the model worked: the title someone chose stays.
+      if (!meta.titleLocked) meta.title = result;
       this.storage.chatMeta.put(meta);
 
       // Also rename the gadget if this is the first chat. Since the gadget likely doesn't have
@@ -10965,6 +10978,39 @@ class OverseerImpl implements AgentHooks {
       // Oh well, just leave the title as "New Chat".
       this.logger.warn("error generating chat title", {
         event: "chat.title.generate.failed", chatId, error: err,
+      });
+    }
+  }
+
+  // After a chat's third response, names it again from the conversation so far, unless someone
+  // named it (see shouldRefreshChatTitle). Best effort: a failure leaves the title as it is, and
+  // the next response tries again.
+  async #refreshChatTitle(chatId: number, initiatorUserId: string): Promise<void> {
+    try {
+      let userMeta = await retryOnDoReset(() => this.users.get(
+          this.users.idFromString(initiatorUserId)).getChatContext(null), this.logger);
+      if (!userMeta.quickModel) return;
+
+      let transcript = buildTitleTranscript(
+          this.storage.chats.list({prefix: chatKeyPrefix(chatId)}));
+      if (!transcript) return;
+
+      let model = getModel(this.env, userMeta.quickModel, userMeta.profile, {
+        metadata: { source: "thread-title", gadgetId: this.ctx.id.toString(), chatId },
+      });
+      let title = cleanChatTitle(await completeText(model, {prompt: chatTitlePrompt(transcript)}));
+      if (!title) return;
+
+      // Read again after the model call, across which the chat may have been deleted or renamed.
+      let meta = this.storage.chatMeta.get(chatId);
+      if (!meta || !shouldRefreshChatTitle(meta)) return;
+      meta.title = title;
+      meta.titleRefreshed = true;
+      this.storage.chatMeta.put(meta);
+    } catch (err) {
+      // Oh well, just leave the title as it is.
+      this.logger.warn("error refreshing chat title", {
+        event: "chat.title.refresh.failed", chatId, error: err,
       });
     }
   }
@@ -15044,6 +15090,8 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
     }
     meta.lastActive = this.impl.getChatTimestamp();
     meta.title = title;
+    // A title someone chose is never replaced by an automatic one (see shouldRefreshChatTitle).
+    meta.titleLocked = true;
     this.impl.storage.chatMeta.put(meta);
   }
 
@@ -17129,9 +17177,11 @@ class AgentSpawnerQueueImpl extends ApprovalQueueImpl implements AgentSpawnerQue
     // spawner's ID (see GatekeeperClientImpl.connectToGadget()).
     let spawnedByGadgetId = callerGadgetId(this.caller);
     if (spawnedByGadgetId === this.gatekeeperId) spawnedByGadgetId = undefined;
-    let meta: AiChatMetadata = {
+    let meta: StoredChatMetadata = {
       id: chatId,
       title,
+      // The spawning gadget chose the title, so the chat is never renamed automatically.
+      titleLocked: true,
       started: timestamp,
       lastActive: timestamp,
       chatToken: crypto.randomUUID(),
